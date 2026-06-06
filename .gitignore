@@ -1,0 +1,27 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+
+# OAuth token / state files (in case anyone points KROGER_TOKEN_PATH at the repo)
+tokens.json
+pending.json
+*.token
+kroger-mcp-state/
+state/
+
+# Build artifacts
+/kroger-mcp
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Go
+vendor/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
