@@ -3,6 +3,7 @@ package kroger
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 )
@@ -10,6 +11,14 @@ import (
 // Product is a simplified Kroger product returned to callers. Price and
 // availability are location-specific and only present when a location_id was
 // supplied.
+//
+// Pricing fields: RegularPrice is the regular shelf price. PromoPrice is the
+// current straightforward shelf/loyalty sale price at that location, set only
+// when the feed reports one (nil = not on promo, which is distinct from $0).
+// OnSale is true when there is a promo strictly below regular. Savings is the
+// per-unit dollars off when on sale. These reflect only simple shelf promos —
+// NOT clip-required digital coupons or multi-buy mechanics (BOGO, B3G3), which
+// resolve at checkout and are not in the product feed.
 type Product struct {
 	ProductID   string   `json:"product_id"`
 	UPC         string   `json:"upc,omitempty"`
@@ -18,9 +27,11 @@ type Product struct {
 	Size        string   `json:"size,omitempty"`
 	Categories  []string `json:"categories,omitempty"`
 
-	RegularPrice float64 `json:"regular_price,omitempty"`
-	PromoPrice   float64 `json:"promo_price,omitempty"`
-	StockLevel   string  `json:"stock_level,omitempty"`
+	RegularPrice float64  `json:"regular_price,omitempty"`
+	PromoPrice   *float64 `json:"promo_price,omitempty"`
+	OnSale       bool     `json:"on_sale"`
+	Savings      *float64 `json:"savings,omitempty"`
+	StockLevel   string   `json:"stock_level,omitempty"`
 
 	Fulfillment []string `json:"fulfillment,omitempty"`
 }
@@ -94,7 +105,20 @@ func toProduct(p product) Product {
 		out.Size = it.Size
 		if it.Price != nil {
 			out.RegularPrice = it.Price.Regular
-			out.PromoPrice = it.Price.Promo
+			// A promo of 0 / negative / absent means "not on promo" — surface
+			// PromoPrice only when the feed reports a real promo value, so a
+			// missing promo (nil) is distinguishable from a genuine price.
+			if promo := it.Price.Promo; promo > 0 {
+				p := promo
+				out.PromoPrice = &p
+				// On sale only when the promo is strictly below regular; a promo
+				// equal to or above regular is not a markdown.
+				if out.RegularPrice > 0 && promo < out.RegularPrice {
+					out.OnSale = true
+					s := math.Round((out.RegularPrice-promo)*100) / 100 // cents, no float noise
+					out.Savings = &s
+				}
+			}
 		}
 		if it.Inventory != nil {
 			out.StockLevel = it.Inventory.StockLevel

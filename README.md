@@ -31,8 +31,21 @@ because Kroger exposes no such endpoints for personal accounts.
 
 - `find_stores(zip_code, radius?, limit?)` → stores with `location_id`, name, address.
 - `search_products(query, location_id, brand?, limit?, fulfillment?)` → products with `product_id`,
-  description, brand, size, price, stock level, fulfillment options.
-- `get_product_details(product_id, location_id)` → fuller detail for one product.
+  description, brand, size, stock level, fulfillment options, and pricing (see below).
+- `get_product_details(product_id, location_id)` → fuller detail for one product (same pricing fields).
+
+**Product pricing fields** (present when a `location_id` is supplied):
+
+- `regular_price` — regular shelf price.
+- `promo_price` — current sale/loyalty price at that store; **omitted when the item isn't on promo**
+  (a missing value is distinct from `$0`).
+- `on_sale` — `true` only when there's a promo strictly below `regular_price`.
+- `savings` — `regular_price − promo_price` when on sale; omitted otherwise.
+
+> **Caveat:** these reflect only straightforward shelf/loyalty promos. They do **not** capture
+> clip-required digital coupons or multi-buy mechanics (BOGO, B3G3, etc.) — those resolve at
+> checkout, not in the product feed. Treat `promo_price` as the current simple sale price, not a
+> prediction of your final cart total.
 
 **Auth (PKCE user token):**
 

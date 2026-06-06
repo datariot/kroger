@@ -80,22 +80,37 @@ func newMockKroger(t *testing.T) *mockKroger {
 
 	mux.HandleFunc("/v1/products", func(w http.ResponseWriter, r *http.Request) {
 		assertBearer(t, r, "app-token-1")
-		writeJSON(w, map[string]any{"data": []map[string]any{{
-			"productId": "0001111041700", "upc": "0001111041700", "brand": "Simple Truth",
-			"description": "Organic Whole Milk", "items": []map[string]any{{
-				"size": "64 fl oz", "price": map[string]any{"regular": 4.49, "promo": 3.99},
-				"inventory":   map[string]any{"stockLevel": "HIGH"},
-				"fulfillment": map[string]any{"inStore": true, "delivery": true},
-			}},
-		}}})
+		writeJSON(w, map[string]any{"data": []map[string]any{
+			{
+				// On sale: promo (3.99) below regular (4.49).
+				"productId": "0001111041700", "upc": "0001111041700", "brand": "Simple Truth",
+				"description": "Organic Whole Milk", "items": []map[string]any{{
+					"size": "64 fl oz", "price": map[string]any{"regular": 4.49, "promo": 3.99},
+					"inventory":   map[string]any{"stockLevel": "HIGH"},
+					"fulfillment": map[string]any{"inStore": true, "delivery": true},
+				}},
+			},
+			{
+				// Not on sale: promo == 0 (the common "no promo" feed value).
+				"productId": "0002222042900", "upc": "0002222042900", "brand": "Kroger",
+				"description": "Whole Milk", "items": []map[string]any{{
+					"size": "1 gal", "price": map[string]any{"regular": 2.99, "promo": 0},
+					"inventory": map[string]any{"stockLevel": "HIGH"},
+				}},
+			},
+		}})
 	})
 
 	mux.HandleFunc("/v1/products/", func(w http.ResponseWriter, r *http.Request) {
 		assertBearer(t, r, "app-token-1")
 		id := strings.TrimPrefix(r.URL.Path, "/v1/products/")
+		// Details path also carries pricing: this item is on sale (4.69 -> 3.49).
 		writeJSON(w, map[string]any{"data": map[string]any{
 			"productId": id, "description": "Organic Whole Milk", "brand": "Simple Truth",
-			"items": []map[string]any{{"size": "64 fl oz"}},
+			"items": []map[string]any{{
+				"size": "64 fl oz", "price": map[string]any{"regular": 4.69, "promo": 3.49},
+				"inventory": map[string]any{"stockLevel": "HIGH"},
+			}},
 		}})
 	})
 
@@ -285,12 +300,81 @@ func TestSearchProducts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SearchProducts: %v", err)
 	}
-	if len(products) != 1 {
-		t.Fatalf("want 1 product, got %d", len(products))
+	if len(products) != 2 {
+		t.Fatalf("want 2 products, got %d", len(products))
 	}
-	p := products[0]
-	if p.ProductID != "0001111041700" || p.RegularPrice != 4.49 || p.StockLevel != "HIGH" {
-		t.Errorf("unexpected product: %+v", p)
+
+	// (a) On-sale item: promo 3.99 < regular 4.49.
+	sale := products[0]
+	if sale.ProductID != "0001111041700" || sale.RegularPrice != 4.49 || sale.StockLevel != "HIGH" {
+		t.Errorf("unexpected on-sale product: %+v", sale)
+	}
+	if !sale.OnSale {
+		t.Errorf("expected on_sale=true for promo 3.99 < regular 4.49")
+	}
+	if sale.PromoPrice == nil || *sale.PromoPrice != 3.99 {
+		t.Errorf("promo_price = %v, want 3.99", sale.PromoPrice)
+	}
+	if sale.Savings == nil || *sale.Savings != 0.50 {
+		t.Errorf("savings = %v, want 0.50", sale.Savings)
+	}
+
+	// (b) Not-on-sale item: promo == 0 → no promo, no phantom savings.
+	plain := products[1]
+	if plain.ProductID != "0002222042900" || plain.RegularPrice != 2.99 {
+		t.Errorf("unexpected plain product: %+v", plain)
+	}
+	if plain.OnSale {
+		t.Errorf("expected on_sale=false when promo is 0")
+	}
+	if plain.PromoPrice != nil {
+		t.Errorf("promo_price should be nil when not on promo, got %v", *plain.PromoPrice)
+	}
+	if plain.Savings != nil {
+		t.Errorf("savings should be nil when not on sale, got %v", *plain.Savings)
+	}
+}
+
+func TestGetProductDetailsPricing(t *testing.T) {
+	m := newMockKroger(t)
+	c, _ := newTestClient(t, m)
+
+	p, err := c.GetProductDetails(context.Background(), "0001111041700", "62000123")
+	if err != nil {
+		t.Fatalf("GetProductDetails: %v", err)
+	}
+	// Details fixture is on sale: 4.69 -> 3.49.
+	if p.RegularPrice != 4.69 {
+		t.Errorf("regular_price = %v, want 4.69", p.RegularPrice)
+	}
+	if !p.OnSale {
+		t.Errorf("expected on_sale=true on details path")
+	}
+	if p.PromoPrice == nil || *p.PromoPrice != 3.49 {
+		t.Errorf("promo_price = %v, want 3.49", p.PromoPrice)
+	}
+	if p.Savings == nil || *p.Savings != 1.20 {
+		t.Errorf("savings = %v, want 1.20", p.Savings)
+	}
+}
+
+func TestPromoAtOrAboveRegularIsNotOnSale(t *testing.T) {
+	// promo present but >= regular must not count as a sale (no phantom savings).
+	got := toProduct(product{
+		ProductID:   "x",
+		Description: "thing",
+		Items:       []productItem{{Price: &price{Regular: 5.00, Promo: 5.00}}},
+	})
+	if got.OnSale {
+		t.Errorf("promo == regular should not be on_sale")
+	}
+	if got.Savings != nil {
+		t.Errorf("no savings expected when promo == regular, got %v", *got.Savings)
+	}
+	// PromoPrice may still be surfaced (a promo value exists), but it must equal
+	// the reported promo, not a markdown.
+	if got.PromoPrice == nil || *got.PromoPrice != 5.00 {
+		t.Errorf("promo_price = %v, want 5.00", got.PromoPrice)
 	}
 }
 
