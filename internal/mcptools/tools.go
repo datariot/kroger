@@ -6,10 +6,12 @@
 //   - find_stores, search_products, get_product_details  (app token, read-only)
 //   - start_auth, complete_auth, auth_status             (PKCE user auth)
 //   - add_to_cart                                        (user token, write-only)
+//   - set_mock_mode, mock_cart, clear_mock_cart          (local test cart)
 //
 // There is intentionally no view_cart, checkout, order-placement, or
-// order-history tool: the public Kroger API exposes none of those, and the user
-// completes checkout in the Kroger app.
+// order-history tool for the REAL cart: the public Kroger API exposes none of
+// those, and the user completes checkout in the Kroger app. The mock_cart tool
+// reads only the local fake cart used in mock mode, never the real one.
 package mcptools
 
 import (
@@ -17,6 +19,7 @@ import (
 	"fmt"
 
 	"github.com/datariot/kroger-mcp/internal/kroger"
+	"github.com/datariot/kroger-mcp/internal/kroger/mockcart"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -60,8 +63,29 @@ func Register(server *mcp.Server, client *kroger.Client) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "add_to_cart",
 		Description: "Add an item to the authenticated user's Kroger cart (write-only). Requires prior sign-in via " +
-			"start_auth/complete_auth. The user completes checkout in the Kroger app; there is no checkout tool.",
+			"start_auth/complete_auth. The user completes checkout in the Kroger app; there is no checkout tool. " +
+			"When mock cart mode is on (see set_mock_mode), the add is recorded to a local test cart instead and " +
+			"no real Kroger write happens.",
 	}, addToCart(client))
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "set_mock_mode",
+		Description: "Toggle mock cart mode for testing meal-planning and shopping workflows. When enabled, add_to_cart " +
+			"records to a local fake cart instead of writing to Kroger (reads still hit the real API). The switch is " +
+			"dynamic — it takes effect on the next add_to_cart call with no restart. Optionally set fail_upcs to make " +
+			"specific products fail on add, to exercise exception handling.",
+	}, setMockMode(client))
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "mock_cart",
+		Description: "Inspect the local fake cart used in mock mode: whether mock mode is on, any configured fail_upcs, " +
+			"and the items recorded so far. This is a test-only view; the real Kroger API has no cart-read endpoint.",
+	}, mockCart(client))
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "clear_mock_cart",
+		Description: "Empty the local fake cart used in mock mode. Does not affect the real Kroger cart.",
+	}, clearMockCart(client))
 }
 
 // --- find_stores ---
@@ -208,15 +232,89 @@ type addToCartInput struct {
 
 type addToCartOutput struct {
 	Status string `json:"status"`
+	Mock   bool   `json:"mock,omitempty" jsonschema:"true when the add was recorded to the local test cart instead of the real Kroger cart"`
 }
 
 func addToCart(c *kroger.Client) func(context.Context, *mcp.CallToolRequest, addToCartInput) (*mcp.CallToolResult, addToCartOutput, error) {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, in addToCartInput) (*mcp.CallToolResult, addToCartOutput, error) {
+		// Capture mode before the call so the status message matches what AddToCart
+		// actually did (it reads the same control file).
+		_, mock := c.MockConfig()
 		if err := c.AddToCart(ctx, in.ProductID, in.Quantity, in.Modality); err != nil {
 			return nil, addToCartOutput{}, err
+		}
+		if mock {
+			return nil, addToCartOutput{
+				Mock:   true,
+				Status: fmt.Sprintf("[MOCK] recorded %d x %s to the local test cart; no real Kroger write occurred", in.Quantity, in.ProductID),
+			}, nil
 		}
 		return nil, addToCartOutput{
 			Status: fmt.Sprintf("added %d x %s to your Kroger cart; finish checkout in the Kroger app", in.Quantity, in.ProductID),
 		}, nil
+	}
+}
+
+// --- set_mock_mode ---
+
+type setMockModeInput struct {
+	Enabled  bool     `json:"enabled" jsonschema:"true to record cart adds locally (no real Kroger write); false to use the real API"`
+	FailUPCs []string `json:"fail_upcs,omitempty" jsonschema:"optional product_ids that add_to_cart should reject, to simulate add failures"`
+}
+
+type setMockModeOutput struct {
+	Enabled  bool     `json:"enabled"`
+	FailUPCs []string `json:"fail_upcs,omitempty"`
+	Status   string   `json:"status"`
+}
+
+func setMockMode(c *kroger.Client) func(context.Context, *mcp.CallToolRequest, setMockModeInput) (*mcp.CallToolResult, setMockModeOutput, error) {
+	return func(_ context.Context, _ *mcp.CallToolRequest, in setMockModeInput) (*mcp.CallToolResult, setMockModeOutput, error) {
+		if err := c.SetMockMode(mockcart.Config{Enabled: in.Enabled, FailUPCs: in.FailUPCs}); err != nil {
+			return nil, setMockModeOutput{}, err
+		}
+		status := "mock cart mode ON; add_to_cart now records locally and skips real Kroger writes"
+		if !in.Enabled {
+			status = "mock cart mode OFF; add_to_cart now writes to the real Kroger cart"
+		}
+		return nil, setMockModeOutput{Enabled: in.Enabled, FailUPCs: in.FailUPCs, Status: status}, nil
+	}
+}
+
+// --- mock_cart ---
+
+type mockCartInput struct{}
+
+type mockCartOutput struct {
+	Enabled  bool             `json:"enabled"`
+	FailUPCs []string         `json:"fail_upcs,omitempty"`
+	Items    []mockcart.Entry `json:"items"`
+}
+
+func mockCart(c *kroger.Client) func(context.Context, *mcp.CallToolRequest, mockCartInput) (*mcp.CallToolResult, mockCartOutput, error) {
+	return func(_ context.Context, _ *mcp.CallToolRequest, _ mockCartInput) (*mcp.CallToolResult, mockCartOutput, error) {
+		cfg, on := c.MockConfig()
+		items, err := c.MockCart()
+		if err != nil {
+			return nil, mockCartOutput{}, err
+		}
+		return nil, mockCartOutput{Enabled: on, FailUPCs: cfg.FailUPCs, Items: items}, nil
+	}
+}
+
+// --- clear_mock_cart ---
+
+type clearMockCartInput struct{}
+
+type clearMockCartOutput struct {
+	Status string `json:"status"`
+}
+
+func clearMockCart(c *kroger.Client) func(context.Context, *mcp.CallToolRequest, clearMockCartInput) (*mcp.CallToolResult, clearMockCartOutput, error) {
+	return func(_ context.Context, _ *mcp.CallToolRequest, _ clearMockCartInput) (*mcp.CallToolResult, clearMockCartOutput, error) {
+		if err := c.ClearMockCart(); err != nil {
+			return nil, clearMockCartOutput{}, err
+		}
+		return nil, clearMockCartOutput{Status: "local mock cart cleared"}, nil
 	}
 }

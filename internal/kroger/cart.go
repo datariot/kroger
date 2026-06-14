@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/datariot/kroger-mcp/internal/kroger/mockcart"
 )
 
 // cartAddRequest is the body for PUT /v1/cart/add.
@@ -36,6 +39,21 @@ func (c *Client) AddToCart(ctx context.Context, productID string, quantity int, 
 	mod, err := normalizeModality(modality)
 	if err != nil {
 		return err
+	}
+
+	// Mock mode is decided per call by the control file in the state dir, so the
+	// switch is dynamic (no restart/rebuild). When on, record to the local fake
+	// cart instead of writing to Kroger, and skip the user-token requirement so
+	// the workflow can be exercised on an unauthenticated machine.
+	if cfg, on := mockcart.Mode(c.store.Dir()); on {
+		c.logger.Info("mock cart mode on; recording add locally (no real Kroger write)",
+			"product_id", productID, "quantity", quantity, "modality", mod)
+		return mockcart.Record(c.store.Dir(), cfg, mockcart.Entry{
+			UPC:      productID,
+			Quantity: quantity,
+			Modality: mod,
+			AddedAt:  time.Now().UTC(),
+		})
 	}
 
 	client, err := c.userClient(ctx)
