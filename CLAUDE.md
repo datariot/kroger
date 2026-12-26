@@ -86,7 +86,7 @@ It targets the same state dir the MCP uses (honors `KROGER_TOKEN_PATH` / `XDG_ST
 
 ### When Claude should use this (testing meal/shopping workflows)
 
-Before running any test that could reach `add_to_cart` — a tether meal-plan cart-fill, the team-chaos cart-fill skill, or a direct `mcp__kroger__add_to_cart` call — **decide whether a real cart write is wanted**. For a test, it almost never is. So:
+Before running any test that could reach `add_to_cart` — a tether meal-plan cart-fill, tether's cart-fill skill, or a direct `mcp__kroger__add_to_cart` call — **decide whether a real cart write is wanted**. For a test, it almost never is. So:
 
 1. `scripts/mock-cart.sh on` (add `--fail …` to test exception handling).
 2. `scripts/mock-cart.sh status` to confirm it's on and start from a clean count (`clear` if needed).
